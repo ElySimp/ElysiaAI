@@ -1,0 +1,29 @@
+# Secret Files
+.env
+.env.example
+
+# Cache Files
+__pycache__/
+.vscode
+*.pyc
+
+# Audio Output
+output.wav
+
+# Logs
+logs/
+chat_log.txt
+realtimesst.log
+
+# Test Files
+test/
+
+# Archive Files
+archive/
+reference/
+
+# Virtual Environments
+.venv/
+venv/
+
+data/

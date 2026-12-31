@@ -1,0 +1,25 @@
+# Lightweight dependencies for Mode 1 on Linux VPS (1 GB RAM friendly).
+# Excludes RealtimeSTT (PyTorch/PortAudio) and TTS libraries unused in Mode 1.
+
+# --- Constraint enforcers ---
+numpy<2.0.0
+protobuf>=3.20.0,<5.0.0
+
+# --- Environment & Config ---
+python-dotenv>=1.0.1
+PyYAML>=6.0
+
+# --- AI Brain (Text Chat) ---
+google-genai>=3.8.0
+
+# --- Local Wake-Word & Voice Music STT (CPU int8) ---
+faster-whisper>=1.1.0
+
+# --- Discord Bot & Voice (DAVE E2EE) ---
+py-cord[voice]>=2.7.0
+davey>=0.1.4,<0.2.0
+PyNaCl>=1.5.0
+
+# --- Music Search & Streaming ---
+yt-dlp>=2025.1.0
+ytmusicapi>=1.9.0
