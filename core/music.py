@@ -777,7 +777,6 @@ class MusicManager:
             return None
 
     def clear(self, guild_id, reset_current=False):
-    def clear(self, guild_id, reset_current=False):
         state = self.get_state(guild_id)
         with self._lock:
             state.queue.clear()
