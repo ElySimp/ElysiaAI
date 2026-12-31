@@ -1,13 +1,13 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-# Automated setup and systemd registration for SynaAI Mode 1 on a Linux VPS.
+# Automated setup and systemd registration for ElysiaAI Mode 1 on a Linux VPS.
 APP_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 APP_USER="$(whoami)"
-SERVICE_NAME="synaai"
+SERVICE_NAME="elysiaai"
 SERVICE_FILE="/etc/systemd/system/${SERVICE_NAME}.service"
 
-echo "=== SynaAI Mode 1 VPS Setup ==="
+echo "=== ElysiaAI Mode 1 VPS Setup ==="
 echo "Project dir : ${APP_DIR}"
 echo "Run user    : ${APP_USER}"
 
@@ -43,7 +43,7 @@ echo ""
 echo "[3/4] Installing systemd service (${SERVICE_FILE})..."
 sudo tee "${SERVICE_FILE}" > /dev/null <<EOF
 [Unit]
-Description=SynaAI Discord Bot (Mode 1)
+Description=ElysiaAI Discord Bot (Mode 1)
 After=network-online.target
 Wants=network-online.target
 
