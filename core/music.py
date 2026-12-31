@@ -111,7 +111,7 @@ class MusicSearcher:
     FFMPEG_BEFORE_OPTIONS = (
         "-reconnect 1 -reconnect_streamed 1 -reconnect_delay_max 5 -nostdin"
     )
-    FFMPEG_OPTIONS = "-vn -loglevel warning"
+    FFMPEG_OPTIONS = "-vn -loglevel error"
     _YT_PLAYER_CLIENTS = ["android_vr", "tv_embedded", "web_safari", "default"]
 
     @classmethod
@@ -655,7 +655,7 @@ class MusicSearcher:
 
         excluded = set(exclude_ids or ())
         excluded.add(video_id)
-        tracks = []
+        candidates = []
         for item in (watch or {}).get("tracks") or []:
             cand_id = item.get("videoId")
             if not cand_id or cand_id in excluded:
@@ -672,7 +672,7 @@ class MusicSearcher:
             )
             thumbnails = item.get("thumbnail") or item.get("thumbnails") or []
             thumb_url = thumbnails[-1].get("url") if thumbnails else None
-            tracks.append(
+            candidates.append(
                 Track(
                     title=title,
                     artist=artists or "Unknown Artist",
@@ -683,9 +683,35 @@ class MusicSearcher:
                     requester="Radio",
                 )
             )
-            if len(tracks) >= limit:
+
+        if not candidates:
+            return []
+
+        # Weighted shuffle: favor the top half for genre coherence while varying order every run.
+        split_idx = min(12, len(candidates))
+        top_pool = candidates[:split_idx]
+        tail_pool = candidates[split_idx:]
+        random.shuffle(top_pool)
+        random.shuffle(tail_pool)
+        ordered = top_pool + tail_pool
+
+        # Prefer at most 1 track per primary artist in each batch for variety.
+        selected = []
+        overflow = []
+        seen_artists = set()
+        for cand in ordered:
+            primary_artist = (cand.artist or "").split(",")[0].strip().lower()
+            if primary_artist and primary_artist != "unknown artist" and primary_artist in seen_artists:
+                overflow.append(cand)
+                continue
+            if primary_artist:
+                seen_artists.add(primary_artist)
+            selected.append(cand)
+            if len(selected) >= limit:
                 break
-        return tracks
+        if len(selected) < limit:
+            selected.extend(overflow[: limit - len(selected)])
+        return selected
 
 
 @dataclass
@@ -699,10 +725,15 @@ class GuildMusicState:
     text_channel_id: int = None
     is_music_active: bool = False
     radio_mode: bool = False
+    radio_anchor: Track = None
     last_track: Track = None
-    played_ids: deque = field(default_factory=lambda: deque(maxlen=50))
+    played_ids: deque = field(default_factory=lambda: deque(maxlen=100))
     last_stopped_track: Track = None
     last_stopped_queue: list = field(default_factory=list)
+    prefetched_key: str = ""
+    prefetched_stream_url: str = ""
+    prefetched_track: Track = None
+    prefetched_at: float = 0.0
 
 
 class MusicManager:
@@ -752,6 +783,7 @@ class MusicManager:
         state = self.get_state(guild_id)
         with self._lock:
             state.queue.clear()
+            self._clear_prefetch_unlocked(state)
             if reset_current:
                 state.current = None
                 state.is_music_active = False
@@ -762,6 +794,7 @@ class MusicManager:
             items = list(state.queue)
             random.shuffle(items)
             state.queue = deque(items)
+            self._clear_prefetch_unlocked(state)
             return len(items)
 
     def set_loop(self, guild_id, mode):
@@ -786,16 +819,60 @@ class MusicManager:
             state.radio_mode = bool(enabled)
             return state.radio_mode
 
+    def set_radio_anchor(self, guild_id, track):
+        if track is None:
+            return
+        state = self.get_state(guild_id)
+        with self._lock:
+            state.radio_anchor = track
+
     def record_played(self, guild_id, track):
         if track is None:
             return
         state = self.get_state(guild_id)
         with self._lock:
             state.last_track = track
+            if state.radio_anchor is None:
+                state.radio_anchor = track
             vid = MusicSearcher.extract_youtube_video_id(track.webpage_url)
             key = vid or track.webpage_url
             if key and key not in state.played_ids:
                 state.played_ids.append(key)
+
+    @staticmethod
+    def _clear_prefetch_unlocked(state):
+        state.prefetched_key = ""
+        state.prefetched_stream_url = ""
+        state.prefetched_track = None
+        state.prefetched_at = 0.0
+
+    def clear_prefetch(self, guild_id):
+        state = self.get_state(guild_id)
+        with self._lock:
+            self._clear_prefetch_unlocked(state)
+
+    def set_prefetch(self, guild_id, key, stream_url, track, timestamp):
+        state = self.get_state(guild_id)
+        with self._lock:
+            state.prefetched_key = str(key or "")
+            state.prefetched_stream_url = str(stream_url or "")
+            state.prefetched_track = track
+            state.prefetched_at = float(timestamp or 0.0)
+
+    def pop_prefetch(self, guild_id, key, now_ts, max_age_sec=1800.0):
+        state = self.get_state(guild_id)
+        with self._lock:
+            if (
+                state.prefetched_key
+                and state.prefetched_key == str(key or "")
+                and state.prefetched_stream_url
+                and state.prefetched_track is not None
+                and (now_ts - state.prefetched_at) <= max_age_sec
+            ):
+                result = (state.prefetched_stream_url, state.prefetched_track)
+                self._clear_prefetch_unlocked(state)
+                return result
+            return None
 
     def snapshot_stopped(self, guild_id):
         """Save current track and queue before stopping so Resume can restore playback."""
@@ -807,6 +884,7 @@ class MusicManager:
             state.last_stopped_queue = list(state.queue)
             state.radio_mode = False
             state.queue.clear()
+            self._clear_prefetch_unlocked(state)
             state.current = None
             state.is_music_active = False
             return state.last_stopped_track, len(state.last_stopped_queue)

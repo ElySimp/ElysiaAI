@@ -289,7 +289,39 @@ class NowPlayingView(_ExpirablePlayerView):
 
     def __init__(self, bot, guild_id, timeout=1800):
         super().__init__(bot, guild_id, timeout=timeout)
+        self._shuffle_btn = None
+        self._queue_btn = None
+        self._sync_playlist_row()
         self.sync_buttons()
+
+    def _sync_playlist_row(self):
+        """Show Shuffle & Queue buttons on row 1 only when >= 2 tracks are queued."""
+        state = self.bot.music.get_state(self.guild_id)
+        show_row = len(state.queue) >= 2
+        if show_row and self._shuffle_btn is None:
+            self._shuffle_btn = discord.ui.Button(
+                label=f"Shuffle ({len(state.queue)})",
+                emoji="🔀",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            self._shuffle_btn.callback = self._on_shuffle
+            self._queue_btn = discord.ui.Button(
+                label="Queue",
+                emoji="📋",
+                style=discord.ButtonStyle.secondary,
+                row=1,
+            )
+            self._queue_btn.callback = self._on_queue
+            self.add_item(self._shuffle_btn)
+            self.add_item(self._queue_btn)
+        elif show_row and self._shuffle_btn is not None:
+            self._shuffle_btn.label = f"Shuffle ({len(state.queue)})"
+        elif not show_row and self._shuffle_btn is not None:
+            self.remove_item(self._shuffle_btn)
+            self.remove_item(self._queue_btn)
+            self._shuffle_btn = None
+            self._queue_btn = None
 
     def sync_buttons(self):
         guild = self.bot.get_guild(self.guild_id)
@@ -326,6 +358,8 @@ class NowPlayingView(_ExpirablePlayerView):
             self.radio_button.label = "Radio"
             self.radio_button.style = discord.ButtonStyle.secondary
 
+        self._sync_playlist_row()
+
     @discord.ui.button(label="Pause", emoji="⏸", style=discord.ButtonStyle.secondary, row=0)
     async def pause_resume_button(self, button, interaction):
         del button
@@ -341,8 +375,10 @@ class NowPlayingView(_ExpirablePlayerView):
 
         if vc.is_paused():
             vc.resume()
+            self.bot.log_music_event(guild, f"Resumed by {interaction.user.display_name}")
         elif vc.is_playing():
             vc.pause()
+            self.bot.log_music_event(guild, f"Paused by {interaction.user.display_name}")
         else:
             await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
             return
@@ -365,6 +401,7 @@ class NowPlayingView(_ExpirablePlayerView):
             return
 
         state._skip_requested = True
+        self.bot.log_music_event(guild, f"Skipped by {interaction.user.display_name}")
         self.expired = True
         self._disable_all()
         self.stop()
@@ -379,7 +416,8 @@ class NowPlayingView(_ExpirablePlayerView):
         guild = interaction.guild
         state = self.bot.music.get_state(guild.id)
         next_modes = {"off": "track", "track": "queue", "queue": "off"}
-        self.bot.music.set_loop(guild.id, next_modes.get(state.loop_mode, "off"))
+        new_mode = self.bot.music.set_loop(guild.id, next_modes.get(state.loop_mode, "off"))
+        self.bot.log_music_event(guild, f"Loop set to {new_mode} by {interaction.user.display_name}")
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
         await interaction.response.edit_message(embed=embed, view=self)
@@ -391,7 +429,12 @@ class NowPlayingView(_ExpirablePlayerView):
             return
         guild = interaction.guild
         state = self.bot.music.get_state(guild.id)
-        self.bot.music.set_radio(guild.id, not state.radio_mode)
+        enabled = self.bot.music.set_radio(guild.id, not state.radio_mode)
+        self.bot.log_music_event(
+            guild, f"Radio {'ON' if enabled else 'OFF'} by {interaction.user.display_name}"
+        )
+        if enabled:
+            self.bot._schedule_prefetch(guild)
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
         await interaction.response.edit_message(embed=embed, view=self)
@@ -403,6 +446,37 @@ class NowPlayingView(_ExpirablePlayerView):
             return
         await interaction.response.defer()
         await self.bot.stop_playback(interaction.guild, reply_target=interaction.channel)
+
+    async def _on_shuffle(self, interaction):
+        if not await _ensure_vc_access(interaction, require_bot_connected=True):
+            return
+        guild = interaction.guild
+        count = self.bot.music.shuffle(guild.id)
+        self.bot.log_music_event(
+            guild, f"Shuffled {count} queued track(s) by {interaction.user.display_name}"
+        )
+        self.bot._schedule_prefetch(guild)
+        self.sync_buttons()
+        embed = self.bot.build_now_playing_embed(guild)
+        await interaction.response.edit_message(embed=embed, view=self)
+
+    async def _on_queue(self, interaction):
+        guild = interaction.guild
+        if not guild:
+            return
+        state = self.bot.music.get_state(guild.id)
+        if not state.queue:
+            await interaction.response.send_message("The upcoming queue is empty.", ephemeral=True)
+            return
+        lines = []
+        for idx, track in enumerate(list(state.queue)[:10]):
+            lines.append(f"`{idx + 1}.` {track.display_title} `{track.duration_str}`")
+        remaining = len(state.queue) - 10
+        if remaining > 0:
+            lines.append(f"...and **{remaining}** more track(s).")
+        embed = discord.Embed(description="\n".join(lines), color=discord.Color(0x2B2D31))
+        embed.set_author(name=f"Up Next ({len(state.queue)} tracks)")
+        await interaction.response.send_message(embed=embed, ephemeral=True)
 
 
 class StoppedPlaybackView(_ExpirablePlayerView):

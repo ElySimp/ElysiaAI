@@ -1,5 +1,7 @@
 # Secret Files
 .env
+cookies.txt
+*.cookies
 .env.example
 
 # Cache Files

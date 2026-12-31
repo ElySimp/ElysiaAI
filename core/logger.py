@@ -1,6 +1,7 @@
 import ctypes
 import datetime
 import logging
+from logging.handlers import TimedRotatingFileHandler
 import os
 import sys
 
@@ -107,6 +108,22 @@ def setup_logging(level=None):
     handler.setLevel(resolved_level)
     handler.setFormatter(_ColorFormatter(use_color=_USE_COLOR))
     root_syna.addHandler(handler)
+
+    # Rotating plain-text console log (rotates every 12h, keeps 7 days) inside logs/.
+    try:
+        os.makedirs("logs", exist_ok=True)
+        file_handler = TimedRotatingFileHandler(
+            os.path.join("logs", "latest.log"),
+            when="H",
+            interval=12,
+            backupCount=14,
+            encoding="utf-8",
+        )
+        file_handler.setLevel(resolved_level)
+        file_handler.setFormatter(_ColorFormatter(use_color=False))
+        root_syna.addHandler(file_handler)
+    except OSError:
+        pass
 
     # Keep noisy third-party libraries at WARNING so terminal output stays readable.
     for noisy in (
