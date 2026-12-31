@@ -1,6 +1,4 @@
 import asyncio
-import os
-import random
 import time
 import discord
 from core.logger import fmt_ms, get_logger
@@ -50,171 +48,107 @@ class DiscordMusicMixin:
         name = guild.name if guild else "?"
         _log.info("[%s] %s", name, detail)
 
-    @staticmethod
-    def _track_prefetch_key(track):
-        if track is None:
-            return ""
-        return track.lazy_query or track.webpage_url or ""
-
-    @staticmethod
-    def _get_fade_sec():
-        try:
-            val = float(os.getenv("MUSIC_FADE_SEC", "0") or "0")
-        except ValueError:
-            return 0.0
-        return max(0.0, min(10.0, val))
-
-    def _cancel_prefetch(self, guild_id):
-        tasks = getattr(self, "_prefetch_tasks", None)
+    def _cancel_radio_task(self, guild_id):
+        tasks = getattr(self, "_radio_tasks", None)
         if not tasks:
             return
         task = tasks.pop(int(guild_id), None)
         if task is not None and not task.done():
             task.cancel()
 
-    async def _fetch_radio_batch(self, loop, guild, state):
-        """Fetch a randomized Radio batch anchored to the user's seed track with light drift."""
-        anchor = state.radio_anchor
-        recent = state.current or state.last_track
-        if anchor is not None and recent is not None and anchor is not recent:
-            primary_seed = anchor if random.random() < 0.75 else recent
-            fallback_seed = recent if primary_seed is anchor else anchor
-        else:
-            primary_seed = anchor or recent
-            fallback_seed = None
-
-        if primary_seed is None:
-            return [], None
-
-        tracks = await loop.run_in_executor(
-            None,
-            self.searcher.get_radio_tracks,
-            primary_seed,
-            list(state.played_ids),
-            5,
-        )
-        if tracks:
-            return tracks, primary_seed
-        if fallback_seed is not None:
-            tracks = await loop.run_in_executor(
-                None,
-                self.searcher.get_radio_tracks,
-                fallback_seed,
-                list(state.played_ids),
-                5,
-            )
-            if tracks:
-                self.music.set_radio_anchor(guild.id, fallback_seed)
-                return tracks, fallback_seed
-        return [], primary_seed
-
-    def _schedule_prefetch(self, guild):
-        """Pre-fill Radio if needed and resolve the next track's stream in the background."""
+    def _schedule_radio_topup(self, guild, seed_track=None):
+        """Keep the rolling 3-track Radio pool topped up via lightweight ytmusicapi HTTP calls."""
         if guild is None:
             return
-        if not hasattr(self, "_prefetch_tasks"):
-            self._prefetch_tasks = {}
-        self._cancel_prefetch(guild.id)
+        if not hasattr(self, "_radio_tasks"):
+            self._radio_tasks = {}
+        self._cancel_radio_task(guild.id)
 
         async def _worker():
             try:
-                await asyncio.sleep(1.5)
+                await asyncio.sleep(1.0)
                 loop = asyncio.get_running_loop()
                 state = self.music.get_state(guild.id)
                 vc = guild.voice_client
-                if vc is None or not vc.is_connected() or not state.is_music_active:
+                if (
+                    vc is None
+                    or not vc.is_connected()
+                    or not state.is_music_active
+                    or not state.radio_mode
+                    or state.loop_mode != "off"
+                ):
                     return
-                if not state.queue and state.radio_mode and state.loop_mode == "off":
-                    if not self._has_human_listeners(guild):
-                        return
-                    radio_tracks, used_seed = await self._fetch_radio_batch(loop, guild, state)
-                    if radio_tracks:
-                        self.music.add_tracks(guild.id, radio_tracks)
-                        _log.info(
-                            "[%s] Radio pre-queued %d track(s) (seed: '%s')",
-                            guild.name,
-                            len(radio_tracks),
-                            used_seed.title if used_seed else "?",
-                        )
-                if not state.queue:
+                if not self._has_human_listeners(guild):
                     return
-                nxt = state.queue[0]
-                key = self._track_prefetch_key(nxt)
-                if not key:
+                pool_len = len(state.radio_pool)
+                if pool_len >= 3:
                     return
-                if state.prefetched_key == key and state.prefetched_stream_url:
+                seed = seed_track or state.current or state.last_track
+                if seed is None:
                     return
-                t0 = time.perf_counter()
-                stream_url, updated = await loop.run_in_executor(
-                    None, self.searcher.resolve_stream, nxt
+
+                # Rolling window: initial fill picks 3 random from top 8;
+                # subsequent top-ups pick 1 random from top 6 of the current track.
+                need = 3 if pool_len == 0 else 1
+                top_k = 8 if pool_len == 0 else 6
+                exclude = self.music.radio_exclude_ids(guild.id)
+                tracks = await loop.run_in_executor(
+                    None,
+                    self.searcher.get_radio_tracks,
+                    seed,
+                    exclude,
+                    need,
+                    top_k,
                 )
-                # Only store if the same track is still next in queue.
-                if state.queue and self._track_prefetch_key(state.queue[0]) == key:
-                    self.music.set_prefetch(guild.id, key, stream_url, updated, time.time())
-                    _log.info(
-                        "[%s] Pre-fetched next: '%s' in %s",
-                        guild.name,
-                        updated.title,
-                        fmt_ms(time.perf_counter() - t0),
-                    )
+                if tracks and state.radio_mode:
+                    added = self.music.add_radio_pool(guild.id, tracks, max_size=3)
+                    if added > 0:
+                        _log.info(
+                            "[%s] Radio pool +%d track(s) (pool=%d, seed='%s')",
+                            guild.name,
+                            added,
+                            len(state.radio_pool),
+                            seed.title,
+                        )
             except asyncio.CancelledError:
                 return
             except Exception as exc:
-                _log.warning("[%s] Prefetch skipped: %s", guild.name, exc)
+                _log.warning("[%s] Radio top-up skipped: %s", guild.name, exc)
 
-        self._prefetch_tasks[int(guild.id)] = asyncio.create_task(_worker())
+        self._radio_tasks[int(guild.id)] = asyncio.create_task(_worker())
 
     async def _build_and_prewarm_source(self, loop, stream_url, updated_track, state):
-        """Create FFmpeg AudioSource (Opus copy or optional fade PCM) and pre-read 1 frame."""
+        """Create FFmpeg AudioSource (Opus passthrough when possible) and pre-read 1 frame."""
         before_options = MusicSearcher.build_ffmpeg_before_options(updated_track.http_headers)
-        fade_sec = self._get_fade_sec()
-        use_fade = fade_sec > 0 and updated_track.duration >= (fade_sec + 4)
-
         source = None
-        if use_fade:
-            fade_in = min(1.5, fade_sec)
-            fade_out_start = max(0.0, float(updated_track.duration) - fade_sec)
-            fade_opts = (
-                f"{MusicSearcher.FFMPEG_OPTIONS} "
-                f"-af afade=t=in:st=0:d={fade_in:.2f},"
-                f"afade=t=out:st={fade_out_start:.2f}:d={fade_sec:.2f}"
-            )
+        is_opus_stream = (
+            "mime=audio%2Fwebm" in stream_url
+            or "mime=audio/webm" in stream_url
+            or "itag=251" in stream_url
+        )
+        if is_opus_stream:
+            try:
+                source = discord.FFmpegOpusAudio(
+                    stream_url,
+                    executable=self.ffmpeg_exec,
+                    codec="copy",
+                    before_options=before_options,
+                    options=MusicSearcher.FFMPEG_OPTIONS,
+                )
+            except Exception as exc:
+                _log.warning(
+                    "FFmpegOpusAudio passthrough failed for '%s' (%s); falling back to PCM.",
+                    updated_track.title,
+                    exc,
+                )
+        if source is None:
             raw_source = discord.FFmpegPCMAudio(
                 stream_url,
                 executable=self.ffmpeg_exec,
                 before_options=before_options,
-                options=fade_opts,
+                options=MusicSearcher.FFMPEG_OPTIONS,
             )
             source = discord.PCMVolumeTransformer(raw_source, volume=state.volume)
-        else:
-            is_opus_stream = (
-                "mime=audio%2Fwebm" in stream_url
-                or "mime=audio/webm" in stream_url
-                or "itag=251" in stream_url
-            )
-            if is_opus_stream:
-                try:
-                    source = discord.FFmpegOpusAudio(
-                        stream_url,
-                        executable=self.ffmpeg_exec,
-                        codec="copy",
-                        before_options=before_options,
-                        options=MusicSearcher.FFMPEG_OPTIONS,
-                    )
-                except Exception as exc:
-                    _log.warning(
-                        "FFmpegOpusAudio passthrough failed for '%s' (%s); falling back to PCM.",
-                        updated_track.title,
-                        exc,
-                    )
-            if source is None:
-                raw_source = discord.FFmpegPCMAudio(
-                    stream_url,
-                    executable=self.ffmpeg_exec,
-                    before_options=before_options,
-                    options=MusicSearcher.FFMPEG_OPTIONS,
-                )
-                source = discord.PCMVolumeTransformer(raw_source, volume=state.volume)
 
         try:
             first_frame = await loop.run_in_executor(None, source.read)
@@ -301,6 +235,9 @@ class DiscordMusicMixin:
         if state.queue:
             nxt = state.queue[0]
             desc_lines.append(f"Up Next: *{nxt.display_title}* (`{nxt.duration_str}`)")
+        elif state.radio_mode and state.radio_pool:
+            nxt = state.radio_pool[0]
+            desc_lines.append(f"Up Next: *{nxt.display_title}* (Radio)")
         elif state.radio_mode:
             desc_lines.append("Up Next: *Auto-Radio (similar tracks)*")
 
@@ -366,7 +303,7 @@ class DiscordMusicMixin:
             or state.radio_mode
             or state.current is not None
         )
-        self._cancel_prefetch(guild.id)
+        self._cancel_radio_task(guild.id)
         last_track, saved_count = self.music.snapshot_stopped(guild.id)
         if vc and (vc.is_playing() or vc.is_paused()):
             stop_player_only(vc)
@@ -468,11 +405,11 @@ class DiscordMusicMixin:
             loop = asyncio.get_running_loop()
             while True:
                 state = self.music.get_state(guild.id)
-                seed_track = state.radio_anchor or state.current or state.last_track
+                seed_track = state.current or state.last_track
                 track = self.music.pop_next(guild.id, skip_track_loop=skip_track_loop)
                 skip_track_loop = False
                 if track is None:
-                    if state.radio_mode and state.loop_mode == "off" and seed_track is not None:
+                    if state.radio_mode and state.loop_mode == "off":
                         if not self._has_human_listeners(guild):
                             self.music.set_radio(guild.id, False)
                             await self._expire_player_view(guild.id)
@@ -481,43 +418,49 @@ class DiscordMusicMixin:
                                 guild, content="Voice channel is empty — stopped Radio."
                             )
                             return
-                        radio_tracks, used_seed = await self._fetch_radio_batch(loop, guild, state)
-                        if radio_tracks:
-                            self.music.add_tracks(guild.id, radio_tracks)
-                            _log.info(
-                                "[%s] Radio queued %d track(s) (seed: '%s')",
-                                guild.name,
-                                len(radio_tracks),
-                                used_seed.title if used_seed else "?",
+                        track = self.music.pop_radio_next(guild.id)
+                        if track is None and seed_track is not None:
+                            exclude = self.music.radio_exclude_ids(guild.id)
+                            radio_tracks = await loop.run_in_executor(
+                                None,
+                                self.searcher.get_radio_tracks,
+                                seed_track,
+                                exclude,
+                                3,
+                                8,
                             )
-                            continue
-                        self.music.set_radio(guild.id, False)
+                            if radio_tracks:
+                                self.music.add_radio_pool(guild.id, radio_tracks, max_size=3)
+                                _log.info(
+                                    "[%s] Radio pool initialized with %d track(s) (seed='%s')",
+                                    guild.name,
+                                    len(state.radio_pool),
+                                    seed_track.title,
+                                )
+                                track = self.music.pop_radio_next(guild.id)
+                        if track is None:
+                            self.music.set_radio(guild.id, False)
+                            await self._expire_player_view(guild.id)
+                            await self._send_channel_message(
+                                guild, content="Radio ended — could not load more similar tracks."
+                            )
+                            return
+                    else:
                         await self._expire_player_view(guild.id)
-                        await self._send_channel_message(
-                            guild, content="Radio ended — could not load more similar tracks."
-                        )
                         return
-                    await self._expire_player_view(guild.id)
-                    return
 
                 t0 = time.perf_counter()
-                prefetch_key = self._track_prefetch_key(track)
-                cached = self.music.pop_prefetch(guild.id, prefetch_key, time.time())
-                if cached is not None:
-                    stream_url, updated_track = cached
-                    resolve_note = "prefetched"
-                else:
-                    try:
-                        stream_url, updated_track = await loop.run_in_executor(
-                            None, self.searcher.resolve_stream, track
-                        )
-                        resolve_note = f"resolved in {fmt_ms(time.perf_counter() - t0)}"
-                    except Exception as exc:
-                        _log.warning("[%s] Failed to resolve '%s': %s", guild.name, track.title, exc)
-                        await self._send_channel_message(
-                            guild, content=f"Skipped **{track.title}** (could not load audio stream)."
-                        )
-                        continue
+                try:
+                    stream_url, updated_track = await loop.run_in_executor(
+                        None, self.searcher.resolve_stream, track
+                    )
+                    resolve_note = f"resolved in {fmt_ms(time.perf_counter() - t0)}"
+                except Exception as exc:
+                    _log.warning("[%s] Failed to resolve '%s': %s", guild.name, track.title, exc)
+                    await self._send_channel_message(
+                        guild, content=f"Skipped **{track.title}** (could not load audio stream)."
+                    )
+                    continue
 
                 state = self.music.get_state(guild.id)
                 state.current = updated_track
@@ -551,7 +494,8 @@ class DiscordMusicMixin:
                     view.message = sent
                     await self._register_player_view(guild.id, view, expire_previous=False)
 
-                self._schedule_prefetch(guild)
+                if state.radio_mode and state.loop_mode == "off" and not state.queue:
+                    self._schedule_radio_topup(guild, seed_track=updated_track)
                 return
 
     async def _enqueue_and_play(self, message, tracks, reply_target=None):
@@ -572,12 +516,11 @@ class DiscordMusicMixin:
         state = self.music.get_state(message.guild.id)
         state.text_channel_id = message.channel.id
         if tracks[0].requester != "Radio":
-            self.music.set_radio_anchor(message.guild.id, tracks[0])
+            self.music.clear_radio_pool(message.guild.id)
         self.music.add_tracks(message.guild.id, tracks)
 
         dest = reply_target or message.channel
         if state.is_music_active and (vc.is_playing() or vc.is_paused()):
-            self._schedule_prefetch(message.guild)
             if len(tracks) == 1:
                 await dest.send(
                     f"Queued: **{tracks[0].display_title}** ({tracks[0].duration_str})"
@@ -769,15 +712,19 @@ class DiscordMusicMixin:
         if cmd == "radio":
             arg_lower = (args or "").strip().lower()
             if arg_lower in ("off", "stop", "disable", "mati", "matikan"):
+                self._cancel_radio_task(guild.id)
                 self.music.set_radio(guild.id, False)
                 await message.reply("Radio mode turned **OFF**.")
                 return
             if arg_lower in ("", "on", "start", "enable", "nyala", "nyalakan"):
                 target_state = (not state.radio_mode) if arg_lower == "" else True
+                if not target_state:
+                    self._cancel_radio_task(guild.id)
                 self.music.set_radio(guild.id, target_state)
                 if target_state:
                     seed = state.current or state.last_track or state.last_stopped_track
                     if state.is_music_active and vc and (vc.is_playing() or vc.is_paused()):
+                        self._schedule_radio_topup(guild, seed_track=seed)
                         await message.reply(
                             "Radio mode turned **ON** — similar tracks will play automatically after the queue."
                         )

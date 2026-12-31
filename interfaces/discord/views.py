@@ -370,7 +370,10 @@ class NowPlayingView(_ExpirablePlayerView):
         state = self.bot.music.get_state(guild.id)
         if not state.is_music_active:
             await self.expire()
-            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            try:
+                await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            except discord.HTTPException:
+                pass
             return
 
         if vc.is_paused():
@@ -380,12 +383,18 @@ class NowPlayingView(_ExpirablePlayerView):
             vc.pause()
             self.bot.log_music_event(guild, f"Paused by {interaction.user.display_name}")
         else:
-            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            try:
+                await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            except discord.HTTPException:
+                pass
             return
 
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
-        await interaction.response.edit_message(embed=embed, view=self)
+        try:
+            await interaction.response.edit_message(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Skip", emoji="⏭", style=discord.ButtonStyle.secondary, row=0)
     async def skip_button(self, button, interaction):
@@ -397,7 +406,10 @@ class NowPlayingView(_ExpirablePlayerView):
         state = self.bot.music.get_state(guild.id)
         if not (vc.is_playing() or vc.is_paused()) or not state.is_music_active:
             await self.expire()
-            await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            try:
+                await interaction.response.send_message("Nothing is playing right now.", ephemeral=True)
+            except discord.HTTPException:
+                pass
             return
 
         state._skip_requested = True
@@ -405,7 +417,10 @@ class NowPlayingView(_ExpirablePlayerView):
         self.expired = True
         self._disable_all()
         self.stop()
-        await interaction.response.edit_message(view=self)
+        try:
+            await interaction.response.edit_message(view=self)
+        except discord.HTTPException:
+            pass
         stop_player_only(vc)
 
     @discord.ui.button(label="Loop", emoji="🔁", style=discord.ButtonStyle.secondary, row=0)
@@ -420,7 +435,10 @@ class NowPlayingView(_ExpirablePlayerView):
         self.bot.log_music_event(guild, f"Loop set to {new_mode} by {interaction.user.display_name}")
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
-        await interaction.response.edit_message(embed=embed, view=self)
+        try:
+            await interaction.response.edit_message(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Radio", emoji="📻", style=discord.ButtonStyle.secondary, row=0)
     async def radio_button(self, button, interaction):
@@ -434,17 +452,23 @@ class NowPlayingView(_ExpirablePlayerView):
             guild, f"Radio {'ON' if enabled else 'OFF'} by {interaction.user.display_name}"
         )
         if enabled:
-            self.bot._schedule_prefetch(guild)
+            self.bot._schedule_radio_topup(guild, seed_track=state.current or state.last_track)
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
-        await interaction.response.edit_message(embed=embed, view=self)
+        try:
+            await interaction.response.edit_message(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
 
     @discord.ui.button(label="Stop", emoji="⏹", style=discord.ButtonStyle.danger, row=0)
     async def stop_button(self, button, interaction):
         del button
         if not await _ensure_vc_access(interaction, require_bot_connected=True):
             return
-        await interaction.response.defer()
+        try:
+            await interaction.response.defer()
+        except discord.HTTPException:
+            pass
         await self.bot.stop_playback(interaction.guild, reply_target=interaction.channel)
 
     async def _on_shuffle(self, interaction):
@@ -455,10 +479,12 @@ class NowPlayingView(_ExpirablePlayerView):
         self.bot.log_music_event(
             guild, f"Shuffled {count} queued track(s) by {interaction.user.display_name}"
         )
-        self.bot._schedule_prefetch(guild)
         self.sync_buttons()
         embed = self.bot.build_now_playing_embed(guild)
-        await interaction.response.edit_message(embed=embed, view=self)
+        try:
+            await interaction.response.edit_message(embed=embed, view=self)
+        except discord.HTTPException:
+            pass
 
     async def _on_queue(self, interaction):
         guild = interaction.guild
@@ -466,7 +492,10 @@ class NowPlayingView(_ExpirablePlayerView):
             return
         state = self.bot.music.get_state(guild.id)
         if not state.queue:
-            await interaction.response.send_message("The upcoming queue is empty.", ephemeral=True)
+            try:
+                await interaction.response.send_message("The upcoming queue is empty.", ephemeral=True)
+            except discord.HTTPException:
+                pass
             return
         lines = []
         for idx, track in enumerate(list(state.queue)[:10]):
@@ -476,7 +505,10 @@ class NowPlayingView(_ExpirablePlayerView):
             lines.append(f"...and **{remaining}** more track(s).")
         embed = discord.Embed(description="\n".join(lines), color=discord.Color(0x2B2D31))
         embed.set_author(name=f"Up Next ({len(state.queue)} tracks)")
-        await interaction.response.send_message(embed=embed, ephemeral=True)
+        try:
+            await interaction.response.send_message(embed=embed, ephemeral=True)
+        except discord.HTTPException:
+            pass
 
 
 class StoppedPlaybackView(_ExpirablePlayerView):

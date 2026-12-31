@@ -143,16 +143,19 @@ class MusicSearcher:
 
     @classmethod
     def _base_ytdlp_opts(cls, extra=None):
+        cookies_file = (os.getenv("YTDLP_COOKIES_FILE") or "").strip().strip('"').strip("'")
+        has_cookies = bool(cookies_file and os.path.isfile(cookies_file))
+        # Skip android_vr/tv_embedded when cookies are active (they reject cookies and add ~10s latency).
+        clients = ["web_safari", "default"] if has_cookies else list(cls._YT_PLAYER_CLIENTS)
         opts = {
             "quiet": True,
             "no_warnings": True,
             "source_address": "0.0.0.0",
             "extractor_args": {
-                "youtube": {"player_client": list(cls._YT_PLAYER_CLIENTS)}
+                "youtube": {"player_client": clients}
             },
         }
-        cookies_file = (os.getenv("YTDLP_COOKIES_FILE") or "").strip().strip('"').strip("'")
-        if cookies_file and os.path.isfile(cookies_file):
+        if has_cookies:
             opts["cookiefile"] = cookies_file
         if extra:
             opts.update(extra)
@@ -631,8 +634,8 @@ class MusicSearcher:
         match = _YOUTUBE_VID_RE.search(str(url or ""))
         return match.group(1) if match else None
 
-    def get_radio_tracks(self, seed_track, exclude_ids=None, limit=5):
-        """Fetch similar tracks from YouTube Music Radio based on a seed track."""
+    def get_radio_tracks(self, seed_track, exclude_ids=None, limit=3, top_k=8):
+        """Pick random similar tracks from the top_k YouTube Music Radio recommendations."""
         if self._ytmusic is None or seed_track is None:
             return []
 
@@ -687,15 +690,13 @@ class MusicSearcher:
         if not candidates:
             return []
 
-        # Weighted shuffle: favor the top half for genre coherence while varying order every run.
-        split_idx = min(12, len(candidates))
-        top_pool = candidates[:split_idx]
-        tail_pool = candidates[split_idx:]
-        random.shuffle(top_pool)
-        random.shuffle(tail_pool)
-        ordered = top_pool + tail_pool
+        # Sample randomly from the top_k most relevant matches so genre stays close without fixed order.
+        pool = candidates[: max(limit, top_k)]
+        random.shuffle(pool)
+        rest = candidates[len(pool) :]
+        random.shuffle(rest)
+        ordered = pool + rest
 
-        # Prefer at most 1 track per primary artist in each batch for variety.
         selected = []
         overflow = []
         seen_artists = set()
@@ -719,21 +720,17 @@ class GuildMusicState:
     """Per-guild playback queue and state."""
 
     queue: deque = field(default_factory=deque)
+    radio_pool: deque = field(default_factory=deque)
     current: Track = None
     loop_mode: str = "off"  # 'off', 'track', or 'queue'
     volume: float = 0.5
     text_channel_id: int = None
     is_music_active: bool = False
     radio_mode: bool = False
-    radio_anchor: Track = None
     last_track: Track = None
     played_ids: deque = field(default_factory=lambda: deque(maxlen=100))
     last_stopped_track: Track = None
     last_stopped_queue: list = field(default_factory=list)
-    prefetched_key: str = ""
-    prefetched_stream_url: str = ""
-    prefetched_track: Track = None
-    prefetched_at: float = 0.0
 
 
 class MusicManager:
@@ -780,11 +777,12 @@ class MusicManager:
             return None
 
     def clear(self, guild_id, reset_current=False):
+    def clear(self, guild_id, reset_current=False):
         state = self.get_state(guild_id)
         with self._lock:
             state.queue.clear()
-            self._clear_prefetch_unlocked(state)
             if reset_current:
+                state.radio_pool.clear()
                 state.current = None
                 state.is_music_active = False
 
@@ -794,7 +792,6 @@ class MusicManager:
             items = list(state.queue)
             random.shuffle(items)
             state.queue = deque(items)
-            self._clear_prefetch_unlocked(state)
             return len(items)
 
     def set_loop(self, guild_id, mode):
@@ -817,14 +814,9 @@ class MusicManager:
         state = self.get_state(guild_id)
         with self._lock:
             state.radio_mode = bool(enabled)
+            if not state.radio_mode:
+                state.radio_pool.clear()
             return state.radio_mode
-
-    def set_radio_anchor(self, guild_id, track):
-        if track is None:
-            return
-        state = self.get_state(guild_id)
-        with self._lock:
-            state.radio_anchor = track
 
     def record_played(self, guild_id, track):
         if track is None:
@@ -832,47 +824,46 @@ class MusicManager:
         state = self.get_state(guild_id)
         with self._lock:
             state.last_track = track
-            if state.radio_anchor is None:
-                state.radio_anchor = track
             vid = MusicSearcher.extract_youtube_video_id(track.webpage_url)
             key = vid or track.webpage_url
             if key and key not in state.played_ids:
                 state.played_ids.append(key)
 
-    @staticmethod
-    def _clear_prefetch_unlocked(state):
-        state.prefetched_key = ""
-        state.prefetched_stream_url = ""
-        state.prefetched_track = None
-        state.prefetched_at = 0.0
-
-    def clear_prefetch(self, guild_id):
+    def radio_exclude_ids(self, guild_id):
+        """Return played IDs plus IDs already sitting in queue or radio_pool."""
         state = self.get_state(guild_id)
         with self._lock:
-            self._clear_prefetch_unlocked(state)
+            excluded = set(state.played_ids)
+            for track in list(state.queue) + list(state.radio_pool):
+                vid = MusicSearcher.extract_youtube_video_id(track.webpage_url)
+                if vid:
+                    excluded.add(vid)
+                elif track.webpage_url:
+                    excluded.add(track.webpage_url)
+            return excluded
 
-    def set_prefetch(self, guild_id, key, stream_url, track, timestamp):
+    def add_radio_pool(self, guild_id, tracks, max_size=3):
         state = self.get_state(guild_id)
         with self._lock:
-            state.prefetched_key = str(key or "")
-            state.prefetched_stream_url = str(stream_url or "")
-            state.prefetched_track = track
-            state.prefetched_at = float(timestamp or 0.0)
+            added = 0
+            for t in tracks or []:
+                if len(state.radio_pool) >= max_size:
+                    break
+                state.radio_pool.append(t)
+                added += 1
+            return added
 
-    def pop_prefetch(self, guild_id, key, now_ts, max_age_sec=1800.0):
+    def pop_radio_next(self, guild_id):
         state = self.get_state(guild_id)
         with self._lock:
-            if (
-                state.prefetched_key
-                and state.prefetched_key == str(key or "")
-                and state.prefetched_stream_url
-                and state.prefetched_track is not None
-                and (now_ts - state.prefetched_at) <= max_age_sec
-            ):
-                result = (state.prefetched_stream_url, state.prefetched_track)
-                self._clear_prefetch_unlocked(state)
-                return result
+            if state.radio_pool:
+                return state.radio_pool.popleft()
             return None
+
+    def clear_radio_pool(self, guild_id):
+        state = self.get_state(guild_id)
+        with self._lock:
+            state.radio_pool.clear()
 
     def snapshot_stopped(self, guild_id):
         """Save current track and queue before stopping so Resume can restore playback."""
@@ -883,8 +874,8 @@ class MusicManager:
                 state.last_stopped_track = seed
             state.last_stopped_queue = list(state.queue)
             state.radio_mode = False
+            state.radio_pool.clear()
             state.queue.clear()
-            self._clear_prefetch_unlocked(state)
             state.current = None
             state.is_music_active = False
             return state.last_stopped_track, len(state.last_stopped_queue)
